@@ -119,10 +119,10 @@ def lost_corrections(text: str, log: list[dict]) -> list[str]:
 
 
 def load_pages(pdf: str):
-    n = int(re.search(r"Pages:\s+(\d+)", subprocess.run(["pdfinfo", pdf], capture_output=True, text=True).stdout).group(1))
+    n = int(re.search(r"Pages:\s+(\d+)", subprocess.run(["pdfinfo", pdf], capture_output=True, text=True, check=True).stdout).group(1))
     pages = []
     for p in range(1, n + 1):
-        t = subprocess.run(["pdftotext", "-f", str(p), "-l", str(p), "-layout", pdf, "-"], capture_output=True, text=True).stdout
+        t = subprocess.run(["pdftotext", "-f", str(p), "-l", str(p), "-layout", pdf, "-"], capture_output=True, text=True, check=True).stdout
         nonempty = [l.strip() for l in t.split("\n") if l.strip()]
         last = nonempty[-1] if nonempty else ""
         pages.append({"pdf": p, "printed": int(last) if re.fullmatch(r"\d{1,4}", last) else None, "key": re.sub(r"[\W_]+", "", t)})
@@ -144,6 +144,12 @@ def main():
     missing = [c for c in COLS if rows and c not in rows[0]]
     if missing:
         sys.exit(f"CSV 열 누락: {missing}")
+    if not any(r["문서"] == args.doc for r in rows):
+        sys.exit(f"오류: CSV에 문서 {args.doc!r}인 행이 없음")
+    bad = [(k, r["처리"]) for k, r in enumerate(rows, 1)
+           if r["문서"] == args.doc and r["처리"].strip() not in ("적용", "기록만")]
+    if bad:
+        sys.exit(f"오류: 「처리」는 적용·기록만 중 하나여야 함(행 번호, 값): {bad}")
 
     text = open(args.inp, encoding="utf-8").read()
     pages = load_pages(args.pdf) if args.pdf else None

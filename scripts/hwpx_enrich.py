@@ -356,16 +356,16 @@ def _page_record(p: int, t: str):
 
 
 def pdf_pages(pdf_path: str):
-    n = int(re.search(r"Pages:\s+(\d+)", subprocess.run(["pdfinfo", pdf_path], capture_output=True, text=True).stdout).group(1))
+    n = int(re.search(r"Pages:\s+(\d+)", subprocess.run(["pdfinfo", pdf_path], capture_output=True, text=True, check=True).stdout).group(1))
     # pdftotext를 한 번만 기동하고 \f(쪽 구분)로 나눈다. 쪽 수와 맞지 않으면 쪽별 호출로 되돌아간다.
-    whole = subprocess.run(["pdftotext", "-layout", pdf_path, "-"], capture_output=True, text=True).stdout
+    whole = subprocess.run(["pdftotext", "-layout", pdf_path, "-"], capture_output=True, text=True, check=True).stdout
     parts = whole.split("\f")
     if len(parts) == n + 1 and parts[-1] == "":
         # 쪽별 호출 결과는 끝에 \f가 붙어 있으므로 같은 문자열이 되도록 되붙인다
         return [_page_record(p, parts[p - 1] + "\f") for p in range(1, n + 1)]
     pages = []
     for p in range(1, n + 1):
-        t = subprocess.run(["pdftotext", "-f", str(p), "-l", str(p), "-layout", pdf_path, "-"], capture_output=True, text=True).stdout
+        t = subprocess.run(["pdftotext", "-f", str(p), "-l", str(p), "-layout", pdf_path, "-"], capture_output=True, text=True, check=True).stdout
         pages.append(_page_record(p, t))
     return pages
 
@@ -664,7 +664,7 @@ def main():
         if i in drop or split_row(line) is not None or not line:
             continue
         if i not in heading_level:
-            if line in drop_texts:
+            if line in drop_texts and i not in style_at:  # 짝이 확정된 문단은 자기 스타일로 이미 판정했다
                 drop.add(i)
                 continue
             if drop_rx and drop_rx.search(line):

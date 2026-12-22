@@ -7,6 +7,8 @@ hwpx_enrich는 인쇄 쪽 번호가 없으면 `p.pdfN`, `--page-label-rule`이�
 import csv
 import sys
 
+import pytest
+
 from _load import load
 
 A = load("scripts/apply_corrections.py", "apply_corrections")
@@ -126,3 +128,25 @@ def test_main_fails_closed_when_a_correction_is_lost(tmp_path, monkeypatch):
     else:
         raise AssertionError("오류 종료해야 한다")
     assert not (tmp_path / "out.md").exists()
+
+
+def _main_with(tmp_path, monkeypatch, doc, treat):
+    md = tmp_path / "in.md"
+    md.write_text("가\n", encoding="utf-8")
+    with open(tmp_path / "c.csv", "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=A.COLS)
+        w.writeheader()
+        w.writerow({"문서": doc, "원본 쪽": "", "원문": "가", "수정문": "나", "유형": "오탈자", "처리": treat, "근거": "", "비고": ""})
+    out = tmp_path / "out.md"
+    monkeypatch.setattr(sys, "argv", ["apply_corrections.py", "--csv", str(tmp_path / "c.csv"), "--doc", "D",
+                                      "--in", str(md), "--out", str(out)])
+    with pytest.raises(SystemExit) as e:
+        A.main()
+    assert not out.exists()
+    return str(e.value)
+
+
+def test_unknown_treatment_and_missing_doc_are_errors(tmp_path, monkeypatch):
+    # 「적욤」이나 문서 이름 오자는 0건 적용으로 조용히 성공하지 않는다.
+    assert "적욤" in _main_with(tmp_path, monkeypatch, "D", "적욤")
+    assert "행이 없음" in _main_with(tmp_path, monkeypatch, "다른 문서", "적용")
