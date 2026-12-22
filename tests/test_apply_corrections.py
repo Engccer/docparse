@@ -60,3 +60,69 @@ def test_main_sends_pdf_prefixed_page_to_global_path(tmp_path, monkeypatch):
                                       "--in", str(md), "--out", str(out)])
     A.main()
     assert out.read_text(encoding="utf-8").count("2024년") == 2
+
+
+def run_main(tmp_path, monkeypatch, text, rows):
+    """rows: (원본 쪽, 원문, 수정문) 또는 (원본 쪽, 원문, 수정문, 유형)."""
+    (tmp_path / "in.md").write_text(text, encoding="utf-8")
+    with open(tmp_path / "c.csv", "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=A.COLS)
+        w.writeheader()
+        for r in rows:
+            page, src, dst = r[:3]
+            w.writerow({"문서": "D", "원본 쪽": page, "원문": src, "수정문": dst,
+                        "유형": r[3] if len(r) > 3 else "오탈자", "처리": "적용", "근거": "", "비고": ""})
+    out = tmp_path / "out.md"
+    monkeypatch.setattr(sys, "argv", ["apply_corrections.py", "--csv", str(tmp_path / "c.csv"), "--doc", "D",
+                                      "--in", str(tmp_path / "in.md"), "--out", str(out)])
+    A.main()
+    return out.read_text(encoding="utf-8")
+
+
+PAGED = "<!-- p.1 (pdf 1) -->\n가나 다라\n<!-- p.2 (pdf 2) -->\n마바 사아\n"
+
+
+def test_page_scoped_row_keeps_earlier_global_rows(tmp_path, monkeypatch):
+    # 쪽 지정 행이 처음에 나눠 둔 구간으로 글을 되살려 앞선 전역 치환을 지우던 결함.
+    out = run_main(tmp_path, monkeypatch, PAGED,
+                   [("2", "마바", "MB"), ("", "가나", "GN"), ("2", "사아", "SA"), ("", "다라", "DR")])
+    assert "GN DR" in out and "MB SA" in out
+
+
+def test_truncated_page_list_is_not_a_scope(tmp_path, monkeypatch):
+    # 자동으로 채운 「1 외」는 줄인 목록이다. 적힌 쪽만 고치면 나머지 쪽이 조용히 남는다.
+    out = run_main(tmp_path, monkeypatch, "<!-- p.1 -->\n오타\n<!-- p.2 -->\n오타\n", [("1 외", "오타", "정타")])
+    assert "오타" not in out
+
+
+def test_source_left_outside_named_pages_is_warned(tmp_path, monkeypatch, capsys):
+    run_main(tmp_path, monkeypatch, "<!-- p.1 -->\n오타\n<!-- p.2 -->\n오타\n", [("1", "오타", "정타")])
+    assert "지정 쪽 밖에 원문 1회" in capsys.readouterr().err
+
+
+def test_chained_rows_pass_final_check(tmp_path, monkeypatch):
+    # 뒤 행이 앞 행의 수정문을 다시 고치거나 통째로 바꾸는 것은 되돌림이 아니다.
+    out = run_main(tmp_path, monkeypatch, PAGED,
+                   [("", "가나", "가나나"), ("1", "가나나", "GN"), ("", "GN 다라", "Z")])
+    assert "Z" in out
+
+
+def test_final_check_reports_lost_rows():
+    log = [{"src": "가", "dst": "나", "n": 1, "src_left": 0, "dst_seen": 1}]
+    assert A.lost_corrections("나", log) == []
+    assert len(A.lost_corrections("가", log)) == 2  # 수정문 사라짐 + 원문 되살아남
+    # 개인정보 삭제처럼 수정문이 빈 행은 원문이 돌아왔는지로 본다.
+    gone = [{"src": "전화", "dst": "", "n": 1, "src_left": 0, "dst_seen": 0}]
+    assert A.lost_corrections("", gone) == []
+    assert len(A.lost_corrections("전화", gone)) == 1
+
+
+def test_main_fails_closed_when_a_correction_is_lost(tmp_path, monkeypatch):
+    monkeypatch.setattr(A, "lost_corrections", lambda text, log: ["사라짐"])
+    try:
+        run_main(tmp_path, monkeypatch, PAGED, [("", "가나", "GN")])
+    except SystemExit as e:
+        assert e.code == 1
+    else:
+        raise AssertionError("오류 종료해야 한다")
+    assert not (tmp_path / "out.md").exists()

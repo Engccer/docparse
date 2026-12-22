@@ -22,7 +22,12 @@ CSV 열(UTF-8 BOM, 첫 줄 머리글):
 문서 전체를 바꿔, 5쪽의 오인식 `2025`를 고치려다 다른 쪽의 진짜 `2025`까지 바꿨다).
 숫자가 아닌 라벨 주석(`p.pdf15`·`p.Ⅰ-5`)은 경계가 아니라 그 쪽 본문이 앞 숫자 쪽 구간에 속하고,
 원본 쪽 칸의 `pdfN` 값은 범위 지정에 쓰지 않는다. 쪽 주석이 없거나 원본 쪽이 비어 있으면 전역 치환이며, 그때 원문이 2회 이상 맞으면
-「표기 정규화」 유형이 아닌 한 경고를 낸다.
+「표기 정규화」 유형이 아닌 한 경고를 낸다. 「85, 87 외」처럼 줄인 쪽 목록은 범위로 쓰지 않고 전역 치환한다.
+쪽을 지정한 행의 원문이 지정 쪽 밖에도 있으면 경고한다.
+
+사후 검사(2026-12-23): 모든 행을 적용한 최종 글에 각 행의 수정문이 남아 있고 원문이 되살아나지 않았는지
+확인한다. 하나라도 어긋나면 파일을 쓰지 않고 오류로 끝난다. 행별 로그의 「적용 ×N」은 그 행을 처리한 순간의
+건수일 뿐이라, 뒤 행이 앞 행의 수정을 되돌려도 드러나지 않기 때문이다.
 """
 from __future__ import annotations
 
@@ -91,6 +96,28 @@ def printed_pages(page_field: str) -> set[int]:
     return {int(n) for n in re.findall(r"(?<![A-Za-z\d])\d+", page_field)}
 
 
+def lost_corrections(text: str, log: list[dict]) -> list[str]:
+    """최종 글에서 사라진 수정. log는 적용 순서대로 쌓은 행별 기록이다.
+
+    src_left·dst_seen은 그 행을 적용한 직후의 원문·수정문 출현 수다. 뒤 행이 이 행의 수정문을 다시
+    고치거나 원문과 같은 글자를 새로 넣는 것은 정상이므로 그만큼은 빼고 센다.
+    """
+    problems = []
+    for i, row in enumerate(log):
+        src, dst = row["src"], row["dst"]
+        variants, consumed, reintroduced = {dst}, 0, 0
+        for later in log[i + 1:]:
+            consumed += sum(later["src"].count(v) * later["n"] for v in variants if v and v != later["src"])
+            variants |= {v.replace(later["src"], later["dst"]) for v in variants if later["src"] in v}
+            reintroduced += later["dst"].count(src) * later["n"]
+        found = sum(text.count(v) for v in variants if v)
+        if "" not in variants and found < row["dst_seen"] - consumed:
+            problems.append(f"최종 글에 수정문 {found}회(적용 직후 {row['dst_seen']}회): {src!r} → {dst!r}")
+        if text.count(src) > row["src_left"] + reintroduced:
+            problems.append(f"최종 글에 원문이 되살아남 {text.count(src)}회(적용 직후 {row['src_left']}회): {src!r}")
+    return problems
+
+
 def load_pages(pdf: str):
     n = int(re.search(r"Pages:\s+(\d+)", subprocess.run(["pdfinfo", pdf], capture_output=True, text=True).stdout).group(1))
     pages = []
@@ -119,11 +146,16 @@ def main():
         sys.exit(f"CSV 열 누락: {missing}")
 
     text = open(args.inp, encoding="utf-8").read()
-    segments = split_by_page(text)
     pages = load_pages(args.pdf) if args.pdf else None
     errors = []
     warnings = []
     applied = 0
+    log = []
+
+    def record(n):
+        log.append({"src": src, "dst": dst, "n": n, "src_left": text.count(src),
+                    "dst_seen": text.count(dst) if dst else 0})
+
     for r in rows:
         if r["문서"] != args.doc:
             continue
@@ -140,25 +172,35 @@ def main():
         if cnt == 0:
             errors.append(f"원문 없음: {src!r}")
             continue
-        wanted = printed_pages(r["원본 쪽"] or "")
-        if segments is not None and wanted:
+        page_field = (r["원본 쪽"] or "").strip()
+        # 「1, 2 외」는 줄인 목록이라 범위가 아니다. 적힌 쪽만 고치면 나머지가 조용히 남는다.
+        wanted = set() if page_field.endswith("외") else printed_pages(page_field)
+        # 쪽 구간은 매번 지금의 글에서 새로 만든다. 처음 나눈 구간을 재사용하면 그사이의 전역 치환이 사라진다.
+        segments = split_by_page(text) if wanted else None
+        if segments is not None:
             segments, n_scoped = replace_in_pages(segments, wanted, src, dst)
             text = "".join(seg for _, seg in segments)
             if n_scoped == 0:
                 errors.append(f"지정 쪽 {sorted(wanted)}에 원문 없음(본문 다른 곳 {cnt}회): {src!r}")
                 continue
             applied += n_scoped
+            record(n_scoped)
+            outside = log[-1]["src_left"] - dst.count(src) * n_scoped
+            if outside > 0:
+                warnings.append(f"지정 쪽 밖에 원문 {outside}회 남음(쪽 {sorted(wanted)}): {src!r}")
             print(f"[적용·쪽 {sorted(wanted)}] {r['유형']} | {src!r} → {dst!r} ×{n_scoped}")
             continue
         if cnt > 1 and r["유형"].strip() != "표기 정규화":
             warnings.append(f"전역 치환 {cnt}회({r['유형']}): {src!r} — 쪽 주석이 없거나 원본 쪽이 비어 범위를 좁히지 못함")
         text = text.replace(src, dst)
         applied += cnt
+        record(cnt)
         print(f"[적용] {r['유형']} | {src!r} → {dst!r} ×{cnt}")
         if dst and src in dst:
             continue
         if src in text:
             errors.append(f"치환 후 잔존: {src!r}")
+    errors.extend(lost_corrections(text, log))
     for w in warnings:
         print("경고:", w, file=sys.stderr)
     if errors:
