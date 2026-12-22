@@ -127,3 +127,32 @@ def test_pdf_pages_falls_back_to_per_page_calls_when_split_count_differs(monkeyp
     got = E.pdf_pages("x.pdf")
     assert [c[0] for c in calls] == ["pdfinfo", "pdftotext", "pdftotext", "pdftotext"]
     assert [p["printed"] for p in got] == [1, 2]
+
+
+def test_annotation_does_not_spread_to_same_text_elsewhere():
+    """같은 글이 한 자리에서만 취소선이면 다른 자리에는 긋지 않는다(최종보고서 델파이 표, 1.15.0)."""
+    lines = ["| 1차 결과 | 월간 일정 운영 |", "| --- | --- |", "| 교무 | 월간 일정 운영 |", "", "2차 조사", "",
+             "| 2차 결과 | 월간 일정 운영 |", "| --- | --- |", "| 교무 2 | 다른 일 |"]
+    plain = lambda t: (t, t, False)
+    annots = [plain("1차 결과"), plain("월간 일정 운영"), plain("교무"), plain("2차 조사"), plain("2차 결과"),
+              ("월간 일정 운영", "~~월간 일정 운영~~", False), plain("교무 2"), plain("다른 일")]
+    report = {}
+    out = E.apply_annotations(lines, annots, report)
+    assert out[0] == lines[0] and out[2] == lines[2]  # 둘째 행은 병합을 채운 복사본이라 첫 행을 따른다
+    assert out[6] == "| 2차 결과 | ~~월간 일정 운영~~ |"
+    assert report["annotation"]["unresolved"] == []
+
+
+def test_annotation_left_out_when_position_is_ambiguous(capsys):
+    lines = ["가", "나", "가"]
+    annots = [("가", "가", False), ("가", "~~가~~", False), ("나", "나", False), ("가", "가", False)]
+    report = {}
+    assert E.apply_annotations(lines, annots, report) == lines
+    assert report["annotation"]["unresolved"] == [(1, "가")]
+    assert "확정하지 못해" in capsys.readouterr().err
+
+
+def test_annotation_single_variant_applies_everywhere_and_quotes():
+    lines = ["면담 인용문", "| a\\|b | x |"]
+    annots = [("면담 인용문", "*면담 인용문*", True), ("a|b", "<mark>a|b</mark>", False)]
+    assert E.apply_annotations(lines, annots, {}) == ["> *면담 인용문*", "| <mark>a\\|b</mark> | x |"]

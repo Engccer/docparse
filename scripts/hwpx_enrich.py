@@ -23,6 +23,7 @@ hwpx_local(hwpx-tomd)은 본문·표를 정확히 옮기지만 다음 정보를 
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import os
 import re
@@ -136,7 +137,7 @@ def walk_sections(z: zipfile.ZipFile, charpr, mark_colors, italic=False):
     )
     top_paras = []  # (plain, style_id)  최상위 문단 + 머리말(header ctrl) 문단, 읽기 순서
     all_style_text = defaultdict(set)  # style_id -> 모든 깊이의 문단 텍스트(삭제·간지 판정용)
-    annots = []  # (plain, annotated) where annotated != plain
+    annots = []  # (plain, annotated, 문단 전체 기울임) 모든 문단, 문서 순서. 서식이 없으면 annotated == plain
     for name in names:
         raw = z.read(name)
         try:
@@ -161,14 +162,11 @@ def walk_sections(z: zipfile.ZipFile, charpr, mark_colors, italic=False):
             plain = norm_ws("".join(r[0] for r in runs))
             if plain:
                 all_style_text[p.get("styleIDRef")].add(plain)
-        # 모든 문단(중첩 포함)의 서식 주석
+        # 모든 문단(중첩 포함)의 서식 주석. 서식 없는 문단도 넣어야 같은 글자의 다른 자리를 구별할 수 있다
         for p in root.iter(f"{{{NS['hp']}}}p"):
-            runs = para_runs(p, charpr, mark_colors, italic)
-            if not any(r[1] or r[2] or r[3] for r in runs):
-                continue
-            plain, ann, whole_italic = annotate(runs)
-            if plain and ann != plain:
-                annots.append((plain, ann, whole_italic))
+            plain, ann, whole_italic = annotate(para_runs(p, charpr, mark_colors, italic))
+            if plain:
+                annots.append((plain, ann, whole_italic and ann != plain))
     return top_paras, annots, all_style_text
 
 
@@ -195,47 +193,125 @@ def has_underline_markup(lines) -> bool:
     return any("<u>" in line or "\\_" in line for line in lines)
 
 
+def _anchors(src, dst):
+    """양쪽에 한 번씩만 나오는 글의 (src 위치, dst 위치) 가운데 순서가 어긋나지 않는 가장 긴 줄기."""
+    cs, cd = Counter(src), Counter(dst)
+    where = {t: i for i, t in enumerate(src) if cs[t] == 1 and cd.get(t) == 1}
+    pairs = [(where[t], j) for j, t in enumerate(dst) if t in where]
+    tails, back = [], []  # tails: 길이별 마지막 (src 위치, pairs 번호)
+    for n, (i, _) in enumerate(pairs):
+        k = bisect.bisect_left(tails, (i, -1))
+        back.append(tails[k - 1][1] if k else None)
+        tails[k:k + 1] = [(i, n)]
+    out = []
+    n = tails[-1][1] if tails else None
+    while n is not None:
+        out.append(pairs[n])
+        n = back[n]
+    return out[::-1]
+
+
+def _segments(lines):
+    """md의 조각을 읽기 순서로: (줄, 칸, 칸 안 번호, 글, 위 칸을 채운 복사본이면 그 조각 번호)."""
+    segs = []
+    above = {}  # (칸, 칸 안 번호) -> (칸 전체 글, 조각 번호). 표가 끝나면 비운다
+    for li, line in enumerate(lines):
+        cells = split_row(line)
+        if cells is None:
+            above = {}
+            segs.append((li, None, 0, line, None))
+            continue
+        cur = {}
+        for ci, cell in enumerate(cells):
+            for pi, seg in enumerate(cell.split("<br>")):
+                prev = above.get((ci, pi))
+                copy_of = prev[1] if prev and prev[0] == cell else None
+                cur[ci, pi] = (cell, len(segs))
+                segs.append((li, ci, pi, seg.replace("\\|", "|"), copy_of))
+        if not line.startswith("| --- "):
+            above = cur
+    return segs
+
+
 def apply_annotations(lines, annots, report):
     """세그먼트(줄 / 셀 / 셀 내 <br> 조각)가 원문과 정확히 같을 때만 주석본으로 치환.
 
+    같은 글이 어떤 자리에서는 취소선이고 다른 자리에서는 아니면 문서 순서로 짝을 찾는다. 짝을 확정할 수 없으면
+    서식을 입히지 않고 보고한다(없는 취소선을 긋지 않는다).
     문단 전체가 기울임인 표 밖 줄은 인용 블록(`> *…*`)으로 만든다(면담 인용문의 들여쓰기).
     """
-    table = {}
-    quote = set()
-    for plain, ann, whole_italic in annots:
-        table.setdefault(plain, ann)
-        if whole_italic:
-            quote.add(plain)
-    esc = {p.replace("|", "\\|"): a.replace("|", "\\|") for p, a in table.items()}
+    variants = defaultdict(set)
+    for plain, ann, quote in annots:
+        variants[plain].add((ann, quote))
+    segs = _segments(lines)
+    src = [a[0] for a in annots]
+    dst = [None if s[4] is not None else s[3] for s in segs]
+    mixed = {t for t, v in variants.items() if len(v) > 1}
+    chosen = {}
+    unresolved = []
+    if mixed & {t for t in dst if t}:
+        anchors = [(-1, -1)] + _anchors(src, dst) + [(len(src), len(dst))]
+        for (s0, d0), (s1, d1) in zip(anchors, anchors[1:]):
+            here = defaultdict(list)
+            for j in range(d0 + 1, d1):
+                if dst[j] in mixed:
+                    here[dst[j]].append(j)
+            if not here:
+                continue
+            origin = defaultdict(list)
+            for i in range(s0 + 1, s1):
+                if src[i] in here:
+                    origin[src[i]].append(annots[i][1:])
+            for text, js in here.items():
+                opts = origin[text]
+                if opts and len(set(opts)) == 1:
+                    opts = [opts[0]] * len(js)
+                if len(opts) == len(js):
+                    chosen.update(zip(js, opts))
+                else:
+                    unresolved += [(segs[j][0] + 1, text) for j in js]
     hit = Counter()
+    done = []
+    for n, (_, _, _, text, copy_of) in enumerate(segs):
+        if copy_of is not None:
+            pick = done[copy_of]
+        elif text in mixed:
+            pick = chosen.get(n)
+        else:
+            pick = next(iter(variants[text])) if text in variants else None
+        if pick is not None and pick[0] == text:
+            pick = None
+        done.append(pick)
+        if pick is not None:
+            hit[text] += 1
     out = []
+    n = 0
     for line in lines:
         cells = split_row(line)
         if cells is None:
-            if line in table:
-                hit[line] += 1
-                out.append(("> " if line in quote else "") + table[line])
-            else:
-                out.append(line)
+            pick = done[n]
+            n += 1
+            out.append(line if pick is None else ("> " if pick[1] else "") + pick[0])
             continue
         new_cells = []
         for cell in cells:
-            parts = cell.split("<br>")
             new_parts = []
-            for seg in parts:
-                if seg in esc:
-                    hit[seg] += 1
-                    new_parts.append(esc[seg])
-                else:
-                    new_parts.append(seg)
+            for seg in cell.split("<br>"):
+                new_parts.append(seg if done[n] is None else done[n][0].replace("|", "\\|"))
+                n += 1
             new_cells.append("<br>".join(new_parts))
         out.append(join_row(new_cells))
-    unmatched = [p for p in table if p not in hit and p.replace("|", "\\|") not in hit]
+    styled = {p for p, v in variants.items() if any(a != p for a, _ in v)}
     report["annotation"] = {
-        "unique_paragraphs": len(table),
+        "unique_paragraphs": len(styled),
         "replaced_segments": sum(hit.values()),
-        "unmatched": unmatched,
+        "mixed_texts": len(mixed),
+        "unresolved": unresolved,
+        "unmatched": [p for p in styled if p not in hit],
     }
+    if unresolved:
+        print(f"경고: 같은 글의 서식이 자리마다 다른데 자리를 확정하지 못해 서식을 뺀 조각 {len(unresolved)}개(줄 "
+              + ", ".join(str(i) for i, _ in unresolved[:10]) + ")", file=sys.stderr)
     return out
 
 
