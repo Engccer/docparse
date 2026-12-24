@@ -64,7 +64,13 @@ def read_header(z: zipfile.ZipFile):
         color = (cp.get("textColor") or "").lstrip("#").upper()
         italic = cp.find("hh:italic", NS) is not None
         charpr[cp.get("id")] = {"strike": strike, "color": color, "italic": italic}
-    return styles, charpr
+    bullets = {}  # 글머리표가 걸린 paraPr id -> 같은 기호를 쓰는 묶음(정의 번호, 확인란 체크 여부)
+    for pp in root.iter(f"{{{NS['hh']}}}paraPr"):
+        hd = pp.find("hh:heading", NS)
+        if hd is not None and (hd.get("type") or "").upper() == "BULLET":
+            bullets[pp.get("id")] = (hd.get("idRef"), pp.get("checked") == "1")
+    bullet_chars = {b.get("char") for b in root.iter(f"{{{NS['hh']}}}bullet")}
+    return styles, charpr, bullets, bullet_chars
 
 
 def t_text(t_elem) -> str:
@@ -129,15 +135,19 @@ def annotate(runs) -> tuple[str, str, bool]:
     return plain, norm_ws("".join(out)), whole_italic
 
 
-def walk_sections(z: zipfile.ZipFile, charpr, mark_colors, italic=False):
-    """section*.xml을 순서대로 걸어 (최상위 문단 목록, 서식 주석 목록)을 만든다."""
+def walk_sections(z: zipfile.ZipFile, charpr, mark_colors, italic=False, bullets=None):
+    """section*.xml을 순서대로 걸어 (최상위 문단 목록, 서식 주석 목록, 스타일별 글)을 만든다.
+
+    세 목록의 글마다 글머리표 묶음(없으면 None)을 함께 담는다. add_bullets가 그것으로 기호를 붙이고 뺀다.
+    """
+    bullets = bullets or {}
     names = sorted(
         (n for n in z.namelist() if re.fullmatch(r"Contents/section\d+\.xml", n)),
         key=lambda n: int(re.search(r"(\d+)", n).group(1)),
     )
-    top_paras = []  # (plain, style_id)  최상위 문단 + 머리말(header ctrl) 문단, 읽기 순서
-    all_style_text = defaultdict(set)  # style_id -> 모든 깊이의 문단 텍스트(삭제·간지 판정용)
-    annots = []  # (plain, annotated, 문단 전체 기울임) 모든 문단, 문서 순서. 서식이 없으면 annotated == plain
+    top_paras = []  # (plain, style_id, 글머리표 묶음)  최상위 문단 + 머리말(header ctrl) 문단, 읽기 순서
+    all_style_text = defaultdict(set)  # style_id -> 모든 깊이의 (문단 텍스트, 글머리표 묶음)(삭제·간지 판정용)
+    annots = []  # (plain, annotated, 문단 전체 기울임, 글머리표 묶음) 모든 문단, 문서 순서. 서식이 없으면 annotated == plain
     for name in names:
         raw = z.read(name)
         try:
@@ -149,24 +159,24 @@ def walk_sections(z: zipfile.ZipFile, charpr, mark_colors, italic=False):
         for p in root.findall("hp:p", NS):
             runs = para_runs(p, charpr, mark_colors, italic)
             plain = norm_ws("".join(r[0] for r in runs))
-            top_paras.append((plain, p.get("styleIDRef")))
+            top_paras.append((plain, p.get("styleIDRef"), bullets.get(p.get("paraPrIDRef"))))
             # 구역 머리말(header ctrl)의 문단: hwpx-tomd가 본문 자리에 한 번 내보낸다(부 제목 등)
             for hdr in p.findall("hp:run/hp:ctrl/hp:header", NS):
                 for hp_ in hdr.iter(f"{{{NS['hp']}}}p"):
                     r2 = para_runs(hp_, charpr, mark_colors, italic)
                     t2 = norm_ws("".join(r[0] for r in r2))
                     if t2:
-                        top_paras.append((t2, hp_.get("styleIDRef")))
+                        top_paras.append((t2, hp_.get("styleIDRef"), bullets.get(hp_.get("paraPrIDRef"))))
         for p in root.iter(f"{{{NS['hp']}}}p"):
             runs = para_runs(p, charpr, mark_colors, italic)
             plain = norm_ws("".join(r[0] for r in runs))
             if plain:
-                all_style_text[p.get("styleIDRef")].add(plain)
+                all_style_text[p.get("styleIDRef")].add((plain, bullets.get(p.get("paraPrIDRef"))))
         # 모든 문단(중첩 포함)의 서식 주석. 서식 없는 문단도 넣어야 같은 글자의 다른 자리를 구별할 수 있다
         for p in root.iter(f"{{{NS['hp']}}}p"):
             plain, ann, whole_italic = annotate(para_runs(p, charpr, mark_colors, italic))
             if plain:
-                annots.append((plain, ann, whole_italic and ann != plain))
+                annots.append((plain, ann, whole_italic and ann != plain, bullets.get(p.get("paraPrIDRef"))))
     return top_paras, annots, all_style_text
 
 
@@ -231,6 +241,34 @@ def _segments(lines):
         if not line.startswith("| --- "):
             above = cur
     return segs
+
+
+def add_bullets(lines, top_paras, annots, all_style_text, bullet_chars):
+    """글머리표 문단의 글 앞에 md가 쓴 기호를 붙여, 조각과 정확히 같은 글로 만든다. 묶음은 떼고 돌려준다.
+
+    hwpx-tomd는 0.5.4부터 자동 글머리표를 「• 항목」처럼 낸다. 기호는 md에서 배운다: 같은 묶음의 글이 기호 한 글자를
+    달고 나온 조각과 글만 나온 조각 가운데 많은 쪽을 따른다. 옛 출력이면 아무것도 붙지 않는다.
+    """
+    plains = {a[0] for a in annots}
+    unbulleted = {a[0] for a in annots if a[3] is None}
+    groups = defaultdict(set)
+    for plain, _, _, group in annots:
+        if group is not None:
+            groups[plain].add(group)
+    votes = defaultdict(Counter)
+    for text in dict.fromkeys(s[3] for s in _segments(lines)):
+        head, _, tail = text.partition(" ")
+        if text in groups and text not in unbulleted:
+            for g in groups[text]:
+                votes[g][""] += 1
+        if len(head) == 1 and (head in bullet_chars or not head.isalnum()) and tail in groups and text not in plains:
+            for g in groups[tail]:
+                votes[g][head + " "] += 1
+    prefix = {g: c.most_common(1)[0][0] for g, c in votes.items()}
+    pre = lambda g: prefix.get(g, "")
+    return ([(pre(g) + t if t else t, sid) for t, sid, g in top_paras],
+            [(pre(g) + t, pre(g) + ann, quote) for t, ann, quote, g in annots],
+            {sid: {pre(g) + t for t, g in texts} for sid, texts in all_style_text.items()})
 
 
 def apply_annotations(lines, annots, report):
@@ -545,7 +583,7 @@ def main():
 
     report = {}
     z = zipfile.ZipFile(args.hwpx)
-    styles, charpr = read_header(z)
+    styles, charpr, bullets, bullet_chars = read_header(z)
     name_to_id = defaultdict(list)
     for sid, nm in styles.items():
         name_to_id[nm].append(sid)
@@ -579,14 +617,15 @@ def main():
     drop_rx = re.compile(args.drop_regex) if args.drop_regex else None
     drop_tbl_rx = re.compile(args.drop_table_regex) if args.drop_table_regex else None
 
-    top_paras, annots, all_style_text = walk_sections(z, charpr, mark_colors, args.italic)
+    lines = open(args.md, encoding="utf-8").read().split("\n")
+    top_paras, annots, all_style_text = add_bullets(
+        lines, *walk_sections(z, charpr, mark_colors, args.italic, bullets), bullet_chars)
     drop_texts = set()
     for sid in drop_styles:
         drop_texts |= all_style_text.get(sid, set())
     layout_texts = set(drop_texts)
     for sid in part_styles:
         layout_texts |= all_style_text.get(sid, set())
-    lines = open(args.md, encoding="utf-8").read().split("\n")
     if has_underline_markup(lines):
         print("경고: 입력 md에 밑줄 표기(<u>·\\_)가 있습니다. 그 줄은 원문 문단과 정확히 일치하지 않아 "
               "제목·서식 보강에서 빠집니다. 보강은 --underline 없이 만든 출력에 쓰세요.", file=sys.stderr)

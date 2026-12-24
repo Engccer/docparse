@@ -3,8 +3,12 @@
 불변식: 1차 정렬(LIS)은 쪽이 문서 순서대로 비감소, 2차 정렬(빈 쪽 채우기)은 1차가 건너뛴 쪽만 채우며 그 순서를 깨지 않는다.
 """
 import importlib.util
+import json
 import pathlib
 import re
+import zipfile
+
+import pytest
 
 spec = importlib.util.spec_from_file_location("hwpx_enrich", pathlib.Path(__file__).resolve().parents[1] / "scripts" / "hwpx_enrich.py")
 E = importlib.util.module_from_spec(spec)
@@ -156,3 +160,61 @@ def test_annotation_single_variant_applies_everywhere_and_quotes():
     lines = ["면담 인용문", "| a\\|b | x |"]
     annots = [("면담 인용문", "*면담 인용문*", True), ("a|b", "<mark>a|b</mark>", False)]
     assert E.apply_annotations(lines, annots, {}) == ["> *면담 인용문*", "| <mark>a\\|b</mark> | x |"]
+
+
+# ---------------------------------------------------------------------------
+# 자동 글머리표: hwpx-tomd 0.5.4부터 문단 앞에 기호가 붙는다. 옛 출력과 새 출력에 같은 서식을 입혀야 한다
+# ---------------------------------------------------------------------------
+def _bullet_hwpx(path):
+    """paraPr 1은 사용자 정의 영역 글머리표, 2는 「o」. charPr 1은 파란색, 2는 취소선. style 1은 개요."""
+    p = lambda text, pp=0, cp=0, st=0: (f'<hp:p paraPrIDRef="{pp}" styleIDRef="{st}"><hp:run charPrIDRef="{cp}">'
+                                        f"<hp:t>{text}</hp:t></hp:run></hp:p>")
+    cell = lambda inner: f"<hp:tc><hp:subList>{inner}</hp:subList></hp:tc>"
+    ns = 'xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head"'
+    header = (f'<hh:head {ns}><hh:styles><hh:style id="0" name="바탕글"/><hh:style id="1" name="개요 1"/></hh:styles>'
+              '<hh:charPr id="0"/><hh:charPr id="1" textColor="#0000FF"/><hh:charPr id="2"><hh:strikeout shape="SOLID"/></hh:charPr>'
+              '<hh:bullet id="1" char="\uf09f"/><hh:bullet id="1" char="o"/>'
+              '<hh:paraPr id="0"><hh:heading type="NONE" idRef="0"/></hh:paraPr>'
+              '<hh:paraPr id="1"><hh:heading type="BULLET" idRef="1"/></hh:paraPr>'
+              '<hh:paraPr id="2"><hh:heading type="BULLET" idRef="2"/></hh:paraPr></hh:head>')
+    body = (p("장 제목", pp=1, st=1) + p("보통 글")
+            + "<hp:p><hp:run><hp:tbl><hp:tr>" + cell(p("파란 항목", 1, 1) + p("지운 항목", 2, 2) + p("- 직접 친 항목", 0, 1))
+            + cell(p("겹친 글", 1, 1) + p("가름") + p("겹친 글", 0, 0)) + "</hp:tr></hp:tbl></hp:run></hp:p>")
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("Contents/header.xml", header)
+        z.writestr("Contents/section0.xml", f"<sec {ns}>{body}</sec>")
+    return path
+
+
+BULLET_MD = ("{0}장 제목\n보통 글\n\n"
+             "| {0}파란 항목<br>{1}지운 항목<br>- 직접 친 항목 | {0}겹친 글<br>가름<br>겹친 글 |\n| --- | --- |\n")
+
+
+@pytest.mark.parametrize("marks", [("", ""), ("• ", "o ")], ids=["old-engine", "new-engine"])
+def test_bullet_paragraphs_keep_styles_with_and_without_symbols(tmp_path, monkeypatch, marks):
+    src, out, rep = tmp_path / "in.md", tmp_path / "out.md", tmp_path / "r.json"
+    src.write_text(BULLET_MD.format(*marks), encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["hwpx_enrich.py", "--hwpx", str(_bullet_hwpx(tmp_path / "d.hwpx")), "--md", str(src),
+                                     "--out", str(out), "--report", str(rep), "--heading", "개요 1:1"])
+    E.main()
+    a, b = marks
+    lines = [ln for ln in out.read_text(encoding="utf-8").splitlines() if ln]
+    assert lines == [
+        f"# {a}장 제목", "보통 글",
+        f"| {a}<mark>파란 항목</mark><br>{b}~~지운 항목~~<br><mark>- 직접 친 항목</mark>"
+        f" | {a}<mark>겹친 글</mark><br>가름<br>겹친 글 |", "| --- | --- |"]
+    report = json.loads(rep.read_text(encoding="utf-8"))
+    assert report["annotation"]["replaced_segments"] == 4
+    assert report["annotation"]["unresolved"] == report["annotation"]["unmatched"] == []
+    assert report["alignment"]["aligned"] == 2
+
+
+@pytest.mark.parametrize("marks", [("", ""), ("• ", "o ")], ids=["old-engine", "new-engine"])
+def test_bullet_paragraphs_dropped_by_style(tmp_path, monkeypatch, marks):
+    """삭제 스타일의 글머리표 문단은 기호가 붙어 있어도 지운다."""
+    src, out = tmp_path / "in.md", tmp_path / "out.md"
+    src.write_text(BULLET_MD.format(*marks), encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["hwpx_enrich.py", "--hwpx", str(_bullet_hwpx(tmp_path / "d.hwpx")), "--md", str(src),
+                                     "--out", str(out), "--drop-style", "개요 1"])
+    E.main()
+    assert out.read_text(encoding="utf-8").splitlines()[0] == "보통 글"
