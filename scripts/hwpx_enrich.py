@@ -50,6 +50,39 @@ def norm_ws(s: str) -> str:
 # ----------------------------------------------------------------------------
 # HWPX 읽기
 # ----------------------------------------------------------------------------
+# hwpx-tomd가 사용자 정의 영역의 글머리 기호(Wingdings)를 바꿔 내는 글자. 엔진의 표와 같아야 한다
+PRIVATE_BULLETS = {0xF000 + code: char for code, char in {
+    0x45: "☜", 0x46: "☞", 0x6C: "●", 0x6D: "❍", 0x6E: "■", 0x6F: "□", 0x70: "□", 0x71: "❑", 0x72: "❒",
+    0x73: "◆", 0x74: "◆", 0x75: "◆", 0x76: "❖", 0x77: "◆", 0x78: "☒", 0x9E: "·", 0x9F: "•", 0xA0: "▪",
+    0xA1: "○", 0xA2: "○", 0xA3: "○", 0xA4: "⊙", 0xA5: "◎", 0xA6: "❍", 0xA7: "▪", 0xA8: "□", 0xAA: "✦",
+    0xAB: "★", 0xAC: "✶", 0xAE: "✹", 0xAF: "✵", 0xD8: "➢", 0xDC: "➲", 0xE0: "→", 0xE8: "➔", 0xF0: "⇨",
+    0xFB: "✗", 0xFC: "✓", 0xFD: "☒", 0xFE: "☑",
+}.items()}
+
+
+def bullet_symbols(root) -> dict:
+    """글머리표가 걸린 paraPr id -> hwpx-tomd(0.5.4 이상)가 문단 앞에 붙이는 기호. 엔진의 규칙과 같다."""
+    defs = list(root.iter(f"{{{NS['hh']}}}bullet"))
+    by_ref = {b.get("id"): b for b in defs}
+    if len(by_ref) < len(defs):  # hwp2hwpx 변환본은 id가 모두 1이고 idRef가 정의된 차례를 가리킨다
+        by_ref = {str(n): b for n, b in enumerate(defs, 1)}
+    out = {}
+    for pp in root.iter(f"{{{NS['hh']}}}paraPr"):
+        hd = pp.find("hh:heading", NS)
+        if hd is None or (hd.get("type") or "").upper() != "BULLET" or hd.get("idRef") not in by_ref:
+            continue
+        b = by_ref[hd.get("idRef")]
+        char = (b.get("char") or "").strip()
+        if pp.get("checked") == "1" and any(sub.get("checkable") == "1" for sub in b):
+            char = (b.get("checkedChar") or "").strip() or char
+        if b.get("useImage") == "1":
+            char = "•"
+        char = "".join(PRIVATE_BULLETS.get(ord(c), "•") if "\ue000" <= c <= "\uf8ff" or c >= "\U000f0000" else c for c in char)
+        if char:
+            out[pp.get("id")] = char
+    return out
+
+
 def read_header(z: zipfile.ZipFile):
     root = ET.fromstring(z.read("Contents/header.xml"))
     styles = {}
@@ -64,13 +97,7 @@ def read_header(z: zipfile.ZipFile):
         color = (cp.get("textColor") or "").lstrip("#").upper()
         italic = cp.find("hh:italic", NS) is not None
         charpr[cp.get("id")] = {"strike": strike, "color": color, "italic": italic}
-    bullets = {}  # 글머리표가 걸린 paraPr id -> 같은 기호를 쓰는 묶음(정의 번호, 확인란 체크 여부)
-    for pp in root.iter(f"{{{NS['hh']}}}paraPr"):
-        hd = pp.find("hh:heading", NS)
-        if hd is not None and (hd.get("type") or "").upper() == "BULLET":
-            bullets[pp.get("id")] = (hd.get("idRef"), pp.get("checked") == "1")
-    bullet_chars = {b.get("char") for b in root.iter(f"{{{NS['hh']}}}bullet")}
-    return styles, charpr, bullets, bullet_chars
+    return styles, charpr, bullet_symbols(root)
 
 
 def t_text(t_elem) -> str:
@@ -138,16 +165,16 @@ def annotate(runs) -> tuple[str, str, bool]:
 def walk_sections(z: zipfile.ZipFile, charpr, mark_colors, italic=False, bullets=None):
     """section*.xml을 순서대로 걸어 (최상위 문단 목록, 서식 주석 목록, 스타일별 글)을 만든다.
 
-    세 목록의 글마다 글머리표 묶음(없으면 None)을 함께 담는다. add_bullets가 그것으로 기호를 붙이고 뺀다.
+    세 목록의 글마다 글머리 기호(없으면 None)를 함께 담는다. add_bullets가 md에 맞춰 붙이거나 뗀다.
     """
     bullets = bullets or {}
     names = sorted(
         (n for n in z.namelist() if re.fullmatch(r"Contents/section\d+\.xml", n)),
         key=lambda n: int(re.search(r"(\d+)", n).group(1)),
     )
-    top_paras = []  # (plain, style_id, 글머리표 묶음)  최상위 문단 + 머리말(header ctrl) 문단, 읽기 순서
-    all_style_text = defaultdict(set)  # style_id -> 모든 깊이의 (문단 텍스트, 글머리표 묶음)(삭제·간지 판정용)
-    annots = []  # (plain, annotated, 문단 전체 기울임, 글머리표 묶음) 모든 문단, 문서 순서. 서식이 없으면 annotated == plain
+    top_paras = []  # (plain, style_id, 글머리 기호)  최상위 문단 + 머리말(header ctrl) 문단, 읽기 순서
+    all_style_text = defaultdict(set)  # style_id -> 모든 깊이의 (문단 텍스트, 글머리 기호)(삭제·간지 판정용)
+    annots = []  # (plain, annotated, 문단 전체 기울임, 글머리 기호) 모든 문단, 문서 순서. 서식이 없으면 annotated == plain
     for name in names:
         raw = z.read(name)
         try:
@@ -243,32 +270,20 @@ def _segments(lines):
     return segs
 
 
-def add_bullets(lines, top_paras, annots, all_style_text, bullet_chars):
-    """글머리표 문단의 글 앞에 md가 쓴 기호를 붙여, 조각과 정확히 같은 글로 만든다. 묶음은 떼고 돌려준다.
+def add_bullets(lines, top_paras, annots, all_style_text):
+    """기호가 붙은 md면 글머리표 문단의 글 앞에 기호를 붙여, 조각과 정확히 같은 글로 만든다. 기호 항목은 떼고 돌려준다.
 
-    hwpx-tomd는 0.5.4부터 자동 글머리표를 「• 항목」처럼 낸다. 기호는 md에서 배운다: 같은 묶음의 글이 기호 한 글자를
-    달고 나온 조각과 글만 나온 조각 가운데 많은 쪽을 따른다. 옛 출력이면 아무것도 붙지 않는다.
+    hwpx-tomd는 0.5.4부터 자동 글머리표를 「• 항목」처럼 낸다. 기호를 붙인 글과 붙이지 않은 글 가운데 md의 조각과
+    더 많이 맞는 쪽을 따른다.
     """
-    plains = {a[0] for a in annots}
-    unbulleted = {a[0] for a in annots if a[3] is None}
-    groups = defaultdict(set)
-    for plain, _, _, group in annots:
-        if group is not None:
-            groups[plain].add(group)
-    votes = defaultdict(Counter)
-    for text in dict.fromkeys(s[3] for s in _segments(lines)):
-        head, _, tail = text.partition(" ")
-        if text in groups and text not in unbulleted:
-            for g in groups[text]:
-                votes[g][""] += 1
-        if len(head) == 1 and (head in bullet_chars or not head.isalnum()) and tail in groups and text not in plains:
-            for g in groups[tail]:
-                votes[g][head + " "] += 1
-    prefix = {g: c.most_common(1)[0][0] for g, c in votes.items()}
-    pre = lambda g: prefix.get(g, "")
-    return ([(pre(g) + t if t else t, sid) for t, sid, g in top_paras],
-            [(pre(g) + t, pre(g) + ann, quote) for t, ann, quote, g in annots],
-            {sid: {pre(g) + t for t, g in texts} for sid, texts in all_style_text.items()})
+    segs = Counter(s[3] for s in _segments(lines) if s[4] is None)
+    with_mark = lambda t, mark: f"{mark} {t}" if mark and t else t
+    matched = lambda texts: sum((Counter(texts) & segs).values())
+    if matched(with_mark(a[0], a[3]) for a in annots) <= matched(a[0] for a in annots):
+        with_mark = lambda t, mark: t
+    return ([(with_mark(t, mark), sid) for t, sid, mark in top_paras],
+            [(with_mark(t, mark), with_mark(ann, mark), quote) for t, ann, quote, mark in annots],
+            {sid: {with_mark(t, mark) for t, mark in texts} for sid, texts in all_style_text.items()})
 
 
 def apply_annotations(lines, annots, report):
@@ -583,7 +598,7 @@ def main():
 
     report = {}
     z = zipfile.ZipFile(args.hwpx)
-    styles, charpr, bullets, bullet_chars = read_header(z)
+    styles, charpr, bullets = read_header(z)
     name_to_id = defaultdict(list)
     for sid, nm in styles.items():
         name_to_id[nm].append(sid)
@@ -619,7 +634,7 @@ def main():
 
     lines = open(args.md, encoding="utf-8").read().split("\n")
     top_paras, annots, all_style_text = add_bullets(
-        lines, *walk_sections(z, charpr, mark_colors, args.italic, bullets), bullet_chars)
+        lines, *walk_sections(z, charpr, mark_colors, args.italic, bullets))
     drop_texts = set()
     for sid in drop_styles:
         drop_texts |= all_style_text.get(sid, set())

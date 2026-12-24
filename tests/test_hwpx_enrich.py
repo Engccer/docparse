@@ -218,3 +218,72 @@ def test_bullet_paragraphs_dropped_by_style(tmp_path, monkeypatch, marks):
                                      "--out", str(out), "--drop-style", "개요 1"])
     E.main()
     assert out.read_text(encoding="utf-8").splitlines()[0] == "보통 글"
+
+
+def _enrich_bullets(tmp_path, monkeypatch, md, body, bullets, *args):
+    """body: (글, paraPr, charPr, style) 목록. paraPr은 test_bullet_symbols_match_engine과 같은 정의를 쓴다."""
+    ns = 'xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head"'
+    paras = "".join(f'<hp:p paraPrIDRef="{pp}" styleIDRef="{st}"><hp:run charPrIDRef="{cp}"><hp:t>{text}</hp:t></hp:run></hp:p>'
+                    for text, pp, cp, st in body)
+    header = (f'<hh:head {ns}><hh:style id="0" name="바탕글"/><hh:style id="1" name="개요 1"/><hh:charPr id="0"/>'
+              '<hh:charPr id="1" textColor="#0000FF"/><hh:charPr id="2"><hh:strikeout shape="SOLID"/></hh:charPr>' + bullets + "</hh:head>")
+    with zipfile.ZipFile(tmp_path / "d.hwpx", "w") as z:
+        z.writestr("Contents/header.xml", header)
+        z.writestr("Contents/section0.xml", f"<sec {ns}>{paras}</sec>")
+    (tmp_path / "in.md").write_text(md, encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["hwpx_enrich.py", "--hwpx", str(tmp_path / "d.hwpx"), "--md", str(tmp_path / "in.md"),
+                                     "--out", str(tmp_path / "out.md"), *args])
+    E.main()
+    return [ln for ln in (tmp_path / "out.md").read_text(encoding="utf-8").splitlines() if ln]
+
+
+def _checkbox(checked_char):
+    return (f'<hh:bullet id="1" char="□" checkedChar="{checked_char}" useImage="0"><hh:paraHead checkable="1"/></hh:bullet>'
+            '<hh:paraPr id="1" checked="0"><hh:heading type="BULLET" idRef="1"/></hh:paraPr>'
+            '<hh:paraPr id="2" checked="1"><hh:heading type="BULLET" idRef="1"/></hh:paraPr>')
+
+
+@pytest.mark.parametrize("off, on, char", [("", "", "☑"), ("□ ", "☑ ", "☑"), ("□ ", "☑ ", "\uf0fe"), ("□ ", "V ", "V")],
+                         ids=["old-engine", "new-engine", "private-use", "letter"])
+def test_same_choices_checked_and_unchecked(tmp_path, monkeypatch, off, on, char):
+    """같은 선택지가 체크된 자리와 안 된 자리에 되풀이돼도 자리마다 맞는 서식을 입힌다."""
+    body = [("1번 문항", 0, 0, 1), ("예", 1, 0, 0), ("아니오", 2, 1, 0),
+            ("2번 문항", 0, 0, 1), ("예", 2, 1, 0), ("아니오", 1, 0, 0)]
+    md = f"1번 문항\n{off}예\n{on}아니오\n2번 문항\n{on}예\n{off}아니오\n"
+    assert _enrich_bullets(tmp_path, monkeypatch, md, body, _checkbox(char), "--heading", "개요 1:2") == [
+        "## 1번 문항", f"{off}예", f"{on}<mark>아니오</mark>", "## 2번 문항", f"{on}<mark>예</mark>", f"{off}아니오"]
+
+
+DASH = '<hh:bullet id="1" char="-"/><hh:paraPr id="1"><hh:heading type="BULLET" idRef="1"/></hh:paraPr>'
+
+
+def test_typed_symbol_does_not_lend_its_style_to_bullet_paragraph(tmp_path, monkeypatch):
+    body = [("- 삭제 항목", 0, 2, 0), ("사이 글", 0, 0, 0), ("삭제 항목", 1, 0, 0)]
+    assert _enrich_bullets(tmp_path, monkeypatch, "- 삭제 항목\n사이 글\n- 삭제 항목\n", body, DASH) == [
+        "~~- 삭제 항목~~", "사이 글", "- 삭제 항목"]
+    assert _enrich_bullets(tmp_path, monkeypatch, "- 삭제 항목\n사이 글\n삭제 항목\n", body, DASH) == [
+        "~~- 삭제 항목~~", "사이 글", "삭제 항목"]
+
+
+def test_old_output_with_joined_cell_paragraphs_keeps_styles(tmp_path, monkeypatch):
+    """`--cell-br` 없는 옛 출력에서 칸이 「※」 문단과 글머리표 문단을 이어 붙여도 기호로 오해하지 않는다."""
+    body = [("※", 0, 0, 0), ("유의 사항", 1, 0, 0), ("파란 항목", 1, 1, 1)]
+    out = _enrich_bullets(tmp_path, monkeypatch, "| ※ 유의 사항 |\n| --- |\n\n파란 항목\n", body, DASH, "--heading", "개요 1:1")
+    assert out[-1] == "# <mark>파란 항목</mark>"
+
+
+def test_bullet_symbols_match_engine(tmp_path):
+    """기호를 정하는 규칙은 엔진의 것을 옮겨 적었으므로 실제 엔진과 묶어 둔다."""
+    core = pytest.importorskip("hwpx_tomd.core")
+    if not hasattr(core, "_bullet_symbols"):
+        pytest.skip("hwpx-tomd 0.5.4 미만")
+    assert E.PRIVATE_BULLETS == core._PRIVATE_BULLETS
+    ns = 'xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head"'
+    for ids in ("1", "2", "3", "4", "5"), ("1",) * 5:
+        chars = ["-", "\uf09f", "\ue123", "", "□"]
+        bullets = "".join(f'<hh:bullet id="{i}" char="{c}" checkedChar="V" useImage="{int(n == 0)}"><hh:paraHead checkable="{int(n == 4)}"/></hh:bullet>'
+                          for n, (i, c) in enumerate(zip(ids, chars)))
+        paras = "".join(f'<hh:paraPr id="{n}{k}" checked="{k}"><hh:heading type="BULLET" idRef="{n}"/></hh:paraPr>'
+                        for n in range(1, 7) for k in (0, 1))
+        root = E.ET.fromstring(f"<hh:head {ns}>{bullets}{paras}</hh:head>")
+        assert E.bullet_symbols(root) == {k: v for k, v in core._bullet_symbols(root).items() if v}
