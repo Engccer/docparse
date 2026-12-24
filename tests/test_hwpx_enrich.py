@@ -237,6 +237,18 @@ def _enrich_bullets(tmp_path, monkeypatch, md, body, bullets, *args):
     return [ln for ln in (tmp_path / "out.md").read_text(encoding="utf-8").splitlines() if ln]
 
 
+def _enrich_body(tmp_path, monkeypatch, md, body):
+    """본문 XML을 그대로 받는다. charPr 1은 파란색, 2는 취소선."""
+    _enrich_bullets(tmp_path, monkeypatch, md, [], "")
+    ns = 'xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph"'
+    header = zipfile.ZipFile(tmp_path / "d.hwpx").read("Contents/header.xml")
+    with zipfile.ZipFile(tmp_path / "d.hwpx", "w") as z:
+        z.writestr("Contents/header.xml", header)
+        z.writestr("Contents/section0.xml", f"<sec {ns}>{body}</sec>")
+    E.main()
+    return (tmp_path / "out.md").read_text(encoding="utf-8")
+
+
 def _checkbox(checked_char):
     return (f'<hh:bullet id="1" char="□" checkedChar="{checked_char}" useImage="0"><hh:paraHead checkable="1"/></hh:bullet>'
             '<hh:paraPr id="1" checked="0"><hh:heading type="BULLET" idRef="1"/></hh:paraPr>'
@@ -294,3 +306,100 @@ def test_3d_strikeout_shapes_mean_no_strikeout(tmp_path, monkeypatch, shape, exp
     """한컴은 취소선이 없는 글자에도 3D 계열 모양을 적는다. 인쇄하면 선이 없다."""
     charpr = f'<hh:charPr id="3"><hh:strikeout shape="{shape}" color="#000000"/></hh:charPr>'
     assert _enrich_bullets(tmp_path, monkeypatch, "문장\n", [("문장", 0, 3, 0)], charpr) == [expected]
+
+
+# ---------------------------------------------------------------------------
+# 번호: hwpx-tomd는 각주·미주 표시와 표·그림 번호를 문단의 글에 끼워 넣는다. 같은 글을 만들어야 짝을 찾는다
+# ---------------------------------------------------------------------------
+NUMBER_MD = "서론1)\n1) 출처는 누리집\n지운 말문2）이다.\n문2） 풀이\n<표 3> 제목\n"
+
+
+def _number_hwpx(path):
+    """제목 뒤의 각주(한컴 저장 방식), 지운 말 뒤의 미주, 파란 표 제목. charPr 1은 파란색, 2는 취소선. style 1은 개요."""
+    run = lambda inner, cp=0: f'<hp:run charPrIDRef="{cp}">{inner}</hp:run>'
+    num = lambda n, kind: f'<hp:ctrl><hp:autoNum num="{n}" numType="{kind}"/></hp:ctrl>'
+    note = lambda tag, n, ends, inner: (f'<hp:ctrl><hp:{tag} number="{n}" {ends}><hp:subList><hp:p styleIDRef="0">{inner}</hp:p>'
+                                        f"</hp:subList></hp:{tag}></hp:ctrl>")
+    ns = 'xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head"'
+    foot = note("footNote", 1, 'suffixChar="41"', run(num(1, "FOOTNOTE") + "<hp:t> 출처는 </hp:t>") + run("<hp:t>누리집</hp:t>", 1))
+    end = note("endNote", 2, 'prefixChar="47928" suffixChar="65289"', run(num(2, "ENDNOTE") + "<hp:t> 풀이</hp:t>"))
+    body = (f'<hp:p styleIDRef="1">{run("<hp:t>서론</hp:t>" + foot)}</hp:p>'
+            f'<hp:p styleIDRef="0">{run("<hp:t>지운 말</hp:t>" + end, 2)}{run("<hp:t>이다.</hp:t>")}</hp:p>'
+            f'<hp:p styleIDRef="0">{run("<hp:t>&lt;표 </hp:t>" + num(3, "TABLE") + "<hp:t>&gt; 제목</hp:t>", 1)}</hp:p>')
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("Contents/header.xml", f'<hh:head {ns}><hh:style id="0" name="바탕글"/><hh:style id="1" name="개요 1"/><hh:charPr id="0"/>'
+                   '<hh:charPr id="1" textColor="#0000FF"/><hh:charPr id="2"><hh:strikeout shape="SOLID"/></hh:charPr></hh:head>')
+        z.writestr("Contents/section0.xml", f"<sec {ns}>{body}</sec>")
+    return path
+
+
+@pytest.mark.parametrize("md, expected", [
+    (NUMBER_MD, ["# 서론1)", "1) 출처는 <mark>누리집</mark>", "~~지운 말문2）~~이다.", "문2） 풀이", "<mark><표 3> 제목</mark>"]),
+    # hwpx-tomd 0.5.2까지는 각주 표시가 없고 문장이 각주 자리에서 끊긴다
+    ("서론\n출처는 누리집\n지운 말\n2 풀이\n이다.\n<표 3> 제목\n",
+     ["# 서론", "출처는 <mark>누리집</mark>", "지운 말", "2 풀이", "이다.", "<mark><표 3> 제목</mark>"]),
+], ids=["new-engine", "old-engine"])
+def test_paragraphs_with_numbers_keep_styles(tmp_path, monkeypatch, md, expected):
+    """각주·미주 표시나 표·그림 번호가 든 문단에도 제목·취소선·글자색을 입힌다."""
+    (tmp_path / "in.md").write_text(md, encoding="utf-8")
+    monkeypatch.setattr("sys.argv", ["hwpx_enrich.py", "--hwpx", str(_number_hwpx(tmp_path / "d.hwpx")), "--md", str(tmp_path / "in.md"),
+                                     "--out", str(tmp_path / "out.md"), "--heading", "개요 1:1"])
+    E.main()
+    assert [ln for ln in (tmp_path / "out.md").read_text(encoding="utf-8").splitlines() if ln] == expected
+
+
+def test_number_text_matches_engine(tmp_path):
+    """번호를 끼우는 규칙은 엔진의 것을 옮겨 적었으므로 실제 엔진의 출력과 묶어 둔다."""
+    core = pytest.importorskip("hwpx_tomd.core")
+    if not hasattr(core, "_note_char"):
+        pytest.skip("hwpx-tomd 0.5.5 미만")
+    assert [ln for ln in core.to_markdown(_number_hwpx(tmp_path / "d.hwpx")).splitlines() if ln] == NUMBER_MD.splitlines()
+    ns = 'xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph"'
+    ends = ["", 'suffixChar=")"'] + [f'prefixChar="{v}" suffixChar="{v}"' for v in ("41", "0", "1", "55296", "65289", "99999999", "(")]
+    for num in ("", 'num="3" number="3"'):
+        for end in ends:
+            for kind in ("TABLE", "PAGE", "FOOTNOTE", "ENDNOTE"):
+                auto = E.ET.fromstring(f'<hp:ctrl {ns}><hp:autoNum {num} numType="{kind}"><hp:autoNumFormat {end}/></hp:autoNum></hp:ctrl>')
+                assert E.number_text(auto) == core.autonum_text(auto[0])
+            for tag in ("footNote", "endNote"):
+                note = E.ET.fromstring(f"<hp:ctrl {ns}><hp:{tag} {num} {end}/></hp:ctrl>")
+                assert E.number_text(note) == core.note_mark(note[0])
+
+
+def _p(inner, cp=0):
+    return f'<hp:p><hp:run charPrIDRef="{cp}">{inner}</hp:run></hp:p>'
+
+
+def _tbl(*cells, side="", title=""):
+    """title을 주면 「<표 1> 제목」 꼴의 표 제목을 단다. 파일에는 제목이 늘 칸보다 먼저 적혀 있다."""
+    caption = (f'<hp:caption side="{side}"><hp:subList>{_p(title)}</hp:subList></hp:caption>') if title else ""
+    return f"<hp:tbl>{caption}<hp:tr>" + "".join(f"<hp:tc><hp:subList>{c}</hp:subList></hp:tc>" for c in cells) + "</hp:tr></hp:tbl>"
+
+
+def _title(n, text):
+    return f'<hp:t>&lt;표 </hp:t><hp:ctrl><hp:autoNum num="{n}" numType="TABLE"/></hp:ctrl><hp:t>&gt; {text}</hp:t>'
+
+
+YES, NOTE = "<hp:t>예</hp:t>", f'<hp:ctrl><hp:footNote number="1" suffixChar="41"><hp:subList>{_p("<hp:t>풀이</hp:t>")}</hp:subList></hp:footNote></hp:ctrl>'
+ENGINE_ORDER = {
+    "caption-below": (_p(_tbl(_p(YES), side="BOTTOM", title=_title(1, "갑"))) + _p(_tbl(_p(YES, 2), side="BOTTOM", title=_title(2, "을"))),
+                      "| 예 |\n| --- |\n\n<표 1> 갑\n\n| ~~예~~ |\n| --- |\n\n<표 2> 을\n"),
+    "caption-above": (_p(_tbl(_p(YES), side="TOP", title=_title(1, "갑"))) + _p(_tbl(_p(YES, 2), side="TOP", title=_title(2, "을"))),
+                      "<표 1> 갑\n\n| 예 |\n| --- |\n\n<표 2> 을\n\n| ~~예~~ |\n| --- |\n"),
+    "note-in-cell": (_p(_tbl(_p("<hp:t>가</hp:t>" + NOTE) + _p(YES), _p(YES, 2))),
+                     "| 가1)<br>예<br>1) 풀이 | ~~예~~ |\n| --- | --- |\n"),
+    "table-in-cell": (_p(_tbl(_p("<hp:t>가</hp:t>" + _tbl(_p(YES), side="BOTTOM", title=_title(2, "을"))), _p(YES, 2), side="BOTTOM", title=_title(1, "갑"))),
+                      "| 가 | ~~예~~ |\n| --- | --- |\n\n| 예 |\n| --- |\n<표 2> 을\n\n<표 1> 갑\n"),
+    "text-after-table": (_p(_tbl(_p(YES)) + "<hp:t>갑</hp:t>") + _p(_tbl(_p(YES, 2)) + "<hp:t>을</hp:t>"),
+                         "| 예 |\n| --- |\n\n갑\n\n| ~~예~~ |\n| --- |\n\n을\n"),
+}
+
+
+@pytest.mark.parametrize("body, md", ENGINE_ORDER.values(), ids=ENGINE_ORDER)
+def test_styles_stay_in_place_where_engine_moves_text(tmp_path, monkeypatch, body, md):
+    """엔진은 표 아래 제목, 칸 안의 각주 글, 칸 속의 표, 표 뒤에 이어 친 글을 파일과 다른 차례로 낸다. 서식이 옆으로 넘어가면 안 된다."""
+    plain = md.replace("~~", "")
+    assert _enrich_body(tmp_path, monkeypatch, plain, body) == md
+    core = pytest.importorskip("hwpx_tomd.core")
+    if hasattr(core, "_note_char"):  # 0.5.5 이상
+        assert core.to_markdown(tmp_path / "d.hwpx", cell_br=True).strip() == plain.strip()

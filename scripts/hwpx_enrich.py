@@ -113,15 +113,40 @@ def t_text(t_elem) -> str:
     return "".join(parts)
 
 
-def para_runs(p_elem, charpr, mark_colors, italic=False):
+def note_mark(note) -> str:
+    """hwpx-tomd가 본문 자리와 각주·미주 글 앞에 두는 표시(「1)」). 엔진의 note_mark와 같은 규칙이다."""
+    def char(value):  # 한컴은 앞뒤 글자를 글자 번호("41")로, hwp2hwpx는 글자 그대로 저장한다
+        if not value or not value.isdecimal():
+            return value or ""
+        return chr(int(value)) if int(value) <= 0xFFFF and chr(int(value)).isprintable() else ""
+    num = note.get("number") or ""
+    return f"{char(note.get('prefixChar'))}{num}{char(note.get('suffixChar'))}" if num else ""
+
+
+def number_text(ctrl) -> str:
+    """<hp:ctrl>에서 hwpx-tomd가 문단의 글에 끼우는 번호: 각주·미주 표시와 표·그림 등의 자동 번호."""
+    out = []
+    for c in ctrl:
+        if local(c.tag) in ("footNote", "endNote"):
+            out.append(note_mark(c))
+        elif local(c.tag) == "autoNum" and (c.get("numType") or "").upper() not in ("FOOTNOTE", "ENDNOTE"):
+            fmt = c.find("hp:autoNumFormat", NS)
+            ends = {} if fmt is None else fmt
+            out.append(f"{ends.get('prefixChar') or ''}{c.get('num') or ''}{ends.get('suffixChar') or ''}")
+    return "".join(out)
+
+
+def para_runs(p_elem, charpr, mark_colors, italic=False, numbers=False):
     """문단 직속 run들의 (텍스트, strike, mark, italic) 목록. 중첩 표·글상자는 제외.
 
     italic=True(--italic)면 기울임 run을 표시해 annotate가 *…*로, 문단 전체 기울임은 인용(> *…*)으로 낸다.
+    numbers=True면 각주·미주 표시와 자동 번호를 제자리에 끼운다.
     """
     runs = []
     for run in p_elem.findall("hp:run", NS):
         cp = charpr.get(run.get("charPrIDRef"), {"strike": False, "color": "", "italic": False})
-        txt = "".join(t_text(t) for t in run.findall("hp:t", NS))
+        txt = "".join(t_text(c) if local(c.tag) == "t" else number_text(c)
+                      for c in run if local(c.tag) == "t" or numbers and local(c.tag) == "ctrl")
         if not txt:
             continue
         runs.append((txt, cp["strike"], cp["color"] in mark_colors, italic and cp.get("italic", False)))
@@ -163,12 +188,79 @@ def annotate(runs) -> tuple[str, str, bool]:
     return plain, norm_ws("".join(out)), whole_italic
 
 
-def walk_sections(z: zipfile.ZipFile, charpr, mark_colors, italic=False, bullets=None):
+def engine_order(root):
+    """(글이 있는 문단 목록, {각주·미주의 첫 문단: 표시}). 목록은 hwpx-tomd가 글을 내는 차례다.
+
+    파일에 적힌 차례와 네 곳이 다르다. 표 뒤에 이어 친 글은 그 표 뒤에, 칸 속의 표는 바깥 표 뒤에, 위 제목이 아닌 표
+    제목은 그 표 뒤에, 각주·미주의 글은 문단(표에서는 칸) 뒤에 나온다. 차례가 다르면 같은 글이 든 옆자리로 서식이 넘어간다.
+    """
+    order, seen, heads = [], set(), {}
+
+    def rec(node, p, notes, inner):
+        for c in node:
+            tag = local(c.tag)
+            if p is not None and p not in seen and (tag == "t" and t_text(c).strip() or tag == "ctrl" and number_text(c)):
+                seen.add(p)
+                order.append(p)
+            if tag in ("footNote", "endNote"):
+                notes.append(c)
+            elif tag != "tbl":
+                rec(c, c if tag == "p" else p, notes, inner)
+            elif inner is None:
+                table(c)
+            else:
+                inner.append(c)
+
+    def block(box, inner=None):
+        """최상위 문단, 칸, 표 제목, 각주 하나. 칸이면 그 속의 표를 inner에 모은다."""
+        notes = []
+        rec(box, box if local(box.tag) == "p" else None, notes, inner)
+        for note in notes:
+            first = len(order)
+            block(note)
+            if len(order) > first:
+                heads[order[first]] = note_mark(note)
+
+    def table(tbl):
+        cap = tbl.find("hp:caption", NS)
+        above = cap is not None and (cap.get("side") or "").upper() == "TOP"
+        if above:
+            block(cap)
+        inner = []
+        for cell in tbl.iterfind("hp:tr/hp:tc", NS):
+            block(cell, inner)
+        for t in inner:
+            table(t)
+        if cap is not None and not above:
+            block(cap)
+
+    for p in root.findall("hp:p", NS):
+        block(p)
+    return order, heads
+
+
+def walk_sections(z: zipfile.ZipFile, charpr, mark_colors, italic=False, bullets=None, shown=frozenset()):
     """section*.xml을 순서대로 걸어 (최상위 문단 목록, 서식 주석 목록, 스타일별 글)을 만든다.
 
     세 목록의 글마다 글머리 기호(없으면 None)를 함께 담는다. add_bullets가 md에 맞춰 붙이거나 뗀다.
+    shown은 md의 조각들이다. 번호를 끼운 글이 거기 있으면 그 글을, 없으면 번호 없는 글을 담는다
+    (각주·미주 표시는 hwpx-tomd 0.5.3부터 나온다).
     """
     bullets = bullets or {}
+    note_heads = {}
+
+    def read(p):
+        """(글, 서식을 입힌 글, 인용 여부, 글머리 기호)"""
+        bullet = bullets.get(p.get("paraPrIDRef"))
+        for numbers in (True, False):
+            runs = para_runs(p, charpr, mark_colors, italic, numbers)
+            if numbers and note_heads.get(p):
+                runs.insert(0, (note_heads[p] + " ", False, False, False))
+            plain, ann, whole_italic = annotate(runs)
+            if plain in shown or bullet and f"{bullet} {plain}" in shown:
+                break
+        return plain, ann, whole_italic and ann != plain, bullet
+
     names = sorted(
         (n for n in z.namelist() if re.fullmatch(r"Contents/section\d+\.xml", n)),
         key=lambda n: int(re.search(r"(\d+)", n).group(1)),
@@ -183,28 +275,24 @@ def walk_sections(z: zipfile.ZipFile, charpr, mark_colors, italic=False, bullets
         except ET.ParseError:
             raw = re.sub(rb"[\x00-\x08\x0b\x0c\x0e-\x1f]", b"", raw)
             root = ET.fromstring(raw)
+        order, heads = engine_order(root)
+        note_heads.update(heads)
         # 최상위 문단: <hs:sec> 직속 <hp:p>
         for p in root.findall("hp:p", NS):
-            runs = para_runs(p, charpr, mark_colors, italic)
-            plain = norm_ws("".join(r[0] for r in runs))
-            top_paras.append((plain, p.get("styleIDRef"), bullets.get(p.get("paraPrIDRef"))))
+            plain, _, _, bullet = read(p)
+            top_paras.append((plain, p.get("styleIDRef"), bullet))
             # 구역 머리말(header ctrl)의 문단: hwpx-tomd가 본문 자리에 한 번 내보낸다(부 제목 등)
             for hdr in p.findall("hp:run/hp:ctrl/hp:header", NS):
                 for hp_ in hdr.iter(f"{{{NS['hp']}}}p"):
-                    r2 = para_runs(hp_, charpr, mark_colors, italic)
-                    t2 = norm_ws("".join(r[0] for r in r2))
-                    if t2:
-                        top_paras.append((t2, hp_.get("styleIDRef"), bullets.get(hp_.get("paraPrIDRef"))))
-        for p in root.iter(f"{{{NS['hp']}}}p"):
-            runs = para_runs(p, charpr, mark_colors, italic)
-            plain = norm_ws("".join(r[0] for r in runs))
-            if plain:
-                all_style_text[p.get("styleIDRef")].add((plain, bullets.get(p.get("paraPrIDRef"))))
+                    plain, _, _, bullet = read(hp_)
+                    if plain:
+                        top_paras.append((plain, hp_.get("styleIDRef"), bullet))
         # 모든 문단(중첩 포함)의 서식 주석. 서식 없는 문단도 넣어야 같은 글자의 다른 자리를 구별할 수 있다
-        for p in root.iter(f"{{{NS['hp']}}}p"):
-            plain, ann, whole_italic = annotate(para_runs(p, charpr, mark_colors, italic))
+        for p in order:
+            plain, ann, quote, bullet = read(p)
             if plain:
-                annots.append((plain, ann, whole_italic and ann != plain, bullets.get(p.get("paraPrIDRef"))))
+                all_style_text[p.get("styleIDRef")].add((plain, bullet))
+                annots.append((plain, ann, quote, bullet))
     return top_paras, annots, all_style_text
 
 
@@ -635,7 +723,7 @@ def main():
 
     lines = open(args.md, encoding="utf-8").read().split("\n")
     top_paras, annots, all_style_text = add_bullets(
-        lines, *walk_sections(z, charpr, mark_colors, args.italic, bullets))
+        lines, *walk_sections(z, charpr, mark_colors, args.italic, bullets, {s[3] for s in _segments(lines)}))
     drop_texts = set()
     for sid in drop_styles:
         drop_texts |= all_style_text.get(sid, set())
