@@ -287,3 +287,10 @@ def test_bullet_symbols_match_engine(tmp_path):
                         for n in range(1, 7) for k in (0, 1))
         root = E.ET.fromstring(f"<hh:head {ns}>{bullets}{paras}</hh:head>")
         assert E.bullet_symbols(root) == {k: v for k, v in core._bullet_symbols(root).items() if v}
+
+
+@pytest.mark.parametrize("shape, expected", [("3D", "문장"), ("THICK3D", "문장"), ("SOLID", "~~문장~~"), ("DOUBLE_SLIM", "~~문장~~")])
+def test_3d_strikeout_shapes_mean_no_strikeout(tmp_path, monkeypatch, shape, expected):
+    """한컴은 취소선이 없는 글자에도 3D 계열 모양을 적는다. 인쇄하면 선이 없다."""
+    charpr = f'<hh:charPr id="3"><hh:strikeout shape="{shape}" color="#000000"/></hh:charPr>'
+    assert _enrich_bullets(tmp_path, monkeypatch, "문장\n", [("문장", 0, 3, 0)], charpr) == [expected]

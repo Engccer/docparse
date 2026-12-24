@@ -92,7 +92,8 @@ def read_header(z: zipfile.ZipFile):
     for cp in root.iter(f"{{{NS['hh']}}}charPr"):
         strike = False
         so = cp.find("hh:strikeout", NS)
-        if so is not None and (so.get("shape") or "NONE").upper() != "NONE":
+        # 한컴은 취소선이 없는 글자에도 3D 계열 모양을 적는다(인쇄하면 선이 없다)
+        if so is not None and (so.get("shape") or "NONE").upper() not in ("NONE", "3D", "REV3D", "THICK3D", "THICKREV3D"):
             strike = True
         color = (cp.get("textColor") or "").lstrip("#").upper()
         italic = cp.find("hh:italic", NS) is not None

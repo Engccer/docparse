@@ -21,13 +21,13 @@ python <스킬루트>/scripts/hwpx_enrich.py --hwpx <원본.hwpx> --md <_hwpxloc
     --pdf <인쇄 PDF> --heading "개요 2:2,개요 3:3,…" --mark-color 0000FF
 ```
 
-- 제목은 `header.xml`의 style 이름(「개요 1~10」, 부 제목은 머리말 스타일)→레벨 매핑, 서식은 `charPr`의 `strikeout`·`textColor`, 쪽 번호는 PDF 쪽 텍스트(pdftotext, poppler 필요)와의 전역 단조 정렬(LIS)로 잡는다(kordoc 등의 추정 페이지네이션은 인쇄본과 어긋나므로 쓰지 않는다).
+- 제목은 `header.xml`의 style 이름(「개요 1~10」, 부 제목은 머리말 스타일)→레벨 매핑, 서식은 `charPr`의 `strikeout`(한컴이 취소선 없는 글자에도 적는 `3D` 계열은 뺀다)·`textColor`, 쪽 번호는 PDF 쪽 텍스트(pdftotext, poppler 필요)와의 전역 단조 정렬(LIS)로 잡는다(kordoc 등의 추정 페이지네이션은 인쇄본과 어긋나므로 쓰지 않는다).
 - 쪽 주석은 기본으로 쪽이 바뀐 뒤 처음 만나는 제목 앞에만 붙는다. `apply_corrections.py`로 원본 쪽을 한정해 치환하려면 `--page-comment-every`를 붙여 쪽이 바뀐 뒤 처음 만나는 표 밖 본문 줄 앞에도 주석을 남긴다.
 - 원본과 달라지는 수정(오탈자·개인정보)은 `apply_corrections.py`로 CSV 경유만.
-- **kordoc·pyhwp는 보조·대조용**: kordoc JSON은 표별 rowSpan/colSpan 명세와 장 제목이 유용하지만 쪽 번호는 자체 추정이고, pyhwp `hwp5proc xml`·한컴 COM 변환본은 **취소선(`line_through`/strikeout)을 표지 제목까지 켜진 것으로 읽어 신뢰할 수 없다**.
+- **kordoc·pyhwp는 보조·대조용**: kordoc JSON은 표별 rowSpan/colSpan 명세와 장 제목이 유용하지만 쪽 번호는 자체 추정이고, pyhwp `hwp5proc xml`은 **취소선(`line_through`)을 표지 제목까지 켜진 것으로 읽어 신뢰할 수 없다**.
 - 표 병합은 `hwpx_local_parse.py <파일.hwpx> --merge-fill`로 세로·가로 병합값을 덮인 칸에 반복 기입한다(빈 칸이 「병합」인지 「원래 빈 셀」인지 독자와 RAG가 구분할 수 없기 때문. 병합셀 하나에 항목 여러 개가 들어 있으면 셀째로 반복되므로 1:1 대응 날조가 생기지 않는다). 엔진 CLI(`hwpx-tomd --merge-fill`)를 직접 부르면 래퍼의 자가검증(누락 의심 시 출력 안 함)을 거치지 않는다.
 
-*근거: 2023 보고서 실측: hwp2hwpx HWPX의 charPr 취소선 10런이 인쇄본과 정확히 일치, COM 21,680런·pyhwp 43,616런은 오판. 보강 실측: (2026-08-28, 554쪽 HWP 보고서에서 제목 301·서식 런 729·쪽 주석 134 실측)*
+*근거: 2023 보고서 실측: hwp2hwpx HWPX의 charPr 취소선 10런이 인쇄본과 정확히 일치, pyhwp 43,616런은 오판. 한컴 저장본은 `3D`를 빼면 서식이 hwp2hwpx 변환본과 모든 줄에서 같음(2026-12-25). 보강 실측: (2026-08-28, 554쪽 HWP 보고서에서 제목 301·서식 런 729·쪽 주석 134 실측)*
 
 ## 초안 HWP + 인쇄 PDF 하이브리드
 
@@ -70,7 +70,7 @@ hwpx_local의 변환 누락·표 정렬 붕괴·마커 손실을 발견하면, �
 1. HWP → `hwpx-automation` 스킬의 `convert/hwp2hwpx.bat <입력.hwp>`(Windows) 또는 `convert/hwp2hwpx.sh`(macOS/Linux)로 HWPX 변환 (Java, 서식 보존).
 2. HWPX → `parsers/hwpx_local_parse.py <파일.hwpx>`로 마크다운 변환(출력 `_hwpxlocal.md`). 긴 지문이 셀 안에 있으면 `--cell-br`, 병합값 반복 기입은 `--merge-fill`, 밑줄 보존(밑줄 `<u>…</u>`, 밑줄 빈칸 `\_`)은 엔진이 밑줄 빈칸을 하나라도 내면 자동으로 켜지고(시험지 빈칸·양식 기입란), 장식 밑줄만 있는 문서는 출력이 종전 그대로다. 그런 문서에서 밑줄이 의미를 가지면 `--underline`으로 켠다. hwpx-tomd 0.5.0 미만이면 밑줄 없이 변환하고 안내한다. `hwpx_enrich.py`는 문단 정확 일치로 보강하므로 밑줄 표기가 있는 줄은 보강에서 빠진다(입력에 밑줄 표기가 있으면 경고).
 3. 이미지 경고·recall/마커 경고가 뜨거나 시각적 배치 재현이 중요하면 Upstage 추가 실행하여 비교(위 「Upstage로 교차/대체하는 경우」).
-4. 보고서류는 변환 직후 `scripts/hwpx_enrich.py`로 제목(개요 스타일)·취소선·글자색·인쇄 PDF 쪽 번호를 보강한다(위 「HWPX 결정론 보강」). 취소선·글자색의 정본은 **hwp2hwpx HWPX의 `charPr`**이며 pyhwp XML·한컴 COM 변환본의 strikeout은 오판이 확인돼 쓰지 않는다.
+4. 보고서류는 변환 직후 `scripts/hwpx_enrich.py`로 제목(개요 스타일)·취소선·글자색·인쇄 PDF 쪽 번호를 보강한다(위 「HWPX 결정론 보강」). 취소선·글자색의 정본은 **HWPX의 `charPr`**(hwp2hwpx 변환본, 한컴 저장본)이며 pyhwp XML의 `line_through`는 오판이 확인돼 쓰지 않는다.
 5. kordoc(`npx --yes --package kordoc --package pdfjs-dist kordoc <hwp> --format json`)은 HWP를 직접 읽어 표별 rowSpan/colSpan 명세·장 제목·글꼴 크기를 JSON으로 주므로 **보조 메타·대조용**으로 유용하다(2026-08-28 554쪽 보고서에서 본문 글자 hwpx_local과 동일, 누락 1자). 단 쪽 번호는 자체 추정(495쪽 vs 인쇄 554쪽)이라 인쇄본 쪽수로 쓰지 않는다. 2026-03의 표 중심 문서 파싱 실패 사례가 있어 Primary로는 여전히 비권장.
 6. hwp2hwpx가 예외로 죽는 HWP(`extendControl IndexOutOfBounds`=컨트롤 문자 수 불일치, `EmptyStackException`=필드 짝 불일치)는 hwpx-automation의 패치 JAR로 재시도하고, 그래도 안 되면 Windows 한컴 COM(`hwpx_com.py --from-hwp`, SSH에서는 `schtasks /IT` 경유)으로 변환한다.
 7. HWPX 편집(`--set-cell`/`--find` 등)은 docparse가 아니라 `hwpx-automation` 스킬의 `hwpx_edit.py`를 쓴다(docparse는 읽기 전용).
